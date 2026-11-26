@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { generateSync } from 'otplib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { blobKeyId, decryptSecret } from '../src/auth/crypto.js';
 import { credentials, devices, users } from '../src/db/schema.js';
@@ -38,7 +39,19 @@ describe('symmetric key rotation', () => {
       cookies: cookie,
       payload: { name: 'c', username: 'u', password: 'device-pw', enablePassword: 'enable-pw' },
     });
-    await app.inject({ method: 'POST', url: '/api/v1/profile/totp/enroll', cookies: cookie });
+    const enroll = await app.inject({
+      method: 'POST',
+      url: '/api/v1/profile/totp/enroll',
+      cookies: cookie,
+      payload: { password: 'longpassword1' },
+    });
+    const totpSecret = new URL(enroll.json().otpauthUrl).searchParams.get('secret') ?? '';
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/profile/totp/confirm',
+      cookies: cookie,
+      payload: { code: generateSync({ secret: totpSecret }) },
+    });
     const group = await app.inject({
       method: 'POST',
       url: `/api/v1/orgs/${orgId}/groups`,

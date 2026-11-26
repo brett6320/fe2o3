@@ -2,7 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { generateToken } from '../auth/crypto.js';
-import { requireAuth } from '../auth/plugin.js';
+import { requireAuth, requireSession } from '../auth/plugin.js';
 import { apiKeys } from '../db/schema.js';
 
 const apiKeySchema = z.object({
@@ -40,7 +40,7 @@ export const apiKeyRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/api-keys',
     {
-      preHandler: requireAuth,
+      preHandler: requireSession,
       schema: {
         tags: ['api-keys'],
         body: z.object({
@@ -80,7 +80,7 @@ export const apiKeyRoutes: FastifyPluginAsyncZod = async (app) => {
   app.delete(
     '/api-keys/:id',
     {
-      preHandler: requireAuth,
+      preHandler: requireSession,
       schema: {
         tags: ['api-keys'],
         params: z.object({ id: z.string() }),
