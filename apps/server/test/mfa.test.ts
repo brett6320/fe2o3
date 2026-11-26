@@ -41,6 +41,7 @@ describe('totp mfa + api keys', () => {
       method: 'POST',
       url: '/api/v1/profile/totp/enroll',
       cookies: cookie,
+      payload: { password: 'longpassword1' },
     });
     expect(enroll.statusCode).toBe(200);
     const otpauthUrl: string = enroll.json().otpauthUrl;

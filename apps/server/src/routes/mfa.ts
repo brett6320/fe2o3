@@ -12,7 +12,8 @@ import { generateSecret, generateURI, verifySync } from 'otplib';
 import { toDataURL } from 'qrcode';
 import { z } from 'zod';
 import { decryptSecret, encryptSecret } from '../auth/crypto.js';
-import { requireAuth } from '../auth/plugin.js';
+import { requireAuth, requireSession } from '../auth/plugin.js';
+import { reauthFailure, reauthSchema, verifyReauth } from '../auth/reauth.js';
 import { createSession, orgsForUser } from '../auth/service.js';
 import { sessions, users, webauthnCredentials } from '../db/schema.js';
 import { respond } from './replies.js';
@@ -31,6 +32,17 @@ function takeChallenge(key: string): string | null {
   return entry.challenge;
 }
 
+/** TOTP secrets awaiting confirmation; the live secret/flag are untouched until a code is confirmed. */
+const pendingTotp = new Map<string, { secret: string; expires: number }>();
+function takePendingTotp(userId: string): string | null {
+  const entry = pendingTotp.get(userId);
+  if (!entry || entry.expires < Date.now()) {
+    pendingTotp.delete(userId);
+    return null;
+  }
+  return entry.secret;
+}
+
 function rpConfig(baseUrl: string) {
   const url = new URL(baseUrl);
   return { rpID: url.hostname, origin: url.origin, rpName: 'fe2o3' };
@@ -43,20 +55,21 @@ export const mfaRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/profile/totp/enroll',
     {
-      preHandler: requireAuth,
+      preHandler: requireSession,
       schema: {
         tags: ['mfa'],
-        response: { 200: z.object({ otpauthUrl: z.string(), qrDataUrl: z.string() }) },
+        body: reauthSchema,
+        response: respond(z.object({ otpauthUrl: z.string(), qrDataUrl: z.string() }), 403),
       },
     },
-    async (req) => {
+    async (req, reply) => {
       const auth = req.auth;
       if (!auth) throw new Error('unreachable');
+      if (!(await verifyReauth(app, auth.userId, req.body))) {
+        return reply.code(403).send(reauthFailure as never);
+      }
       const secret = generateSecret();
-      await app.db
-        .update(users)
-        .set({ totpSecretEnc: encryptSecret(secret, app.config.keyring), totpEnabled: false })
-        .where(eq(users.id, auth.userId));
+      pendingTotp.set(auth.userId, { secret, expires: Date.now() + 10 * 60_000 });
       const otpauthUrl = generateURI({ issuer: 'fe2o3', label: auth.email, secret });
       return { otpauthUrl, qrDataUrl: await toDataURL(otpauthUrl) };
     },
@@ -65,7 +78,7 @@ export const mfaRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/profile/totp/confirm',
     {
-      preHandler: requireAuth,
+      preHandler: requireSession,
       schema: {
         tags: ['mfa'],
         body: z.object({ code: z.string().min(6).max(8) }),
@@ -75,21 +88,24 @@ export const mfaRoutes: FastifyPluginAsyncZod = async (app) => {
     async (req, reply) => {
       const auth = req.auth;
       if (!auth) throw new Error('unreachable');
-      const [user] = await app.db.select().from(users).where(eq(users.id, auth.userId)).limit(1);
-      if (!user?.totpSecretEnc) {
+      const secret = takePendingTotp(auth.userId);
+      if (!secret) {
         return reply.code(400).send({
           statusCode: 400,
           error: 'Bad Request',
           message: 'No pending enrollment',
         } as never);
       }
-      const secret = decryptSecret(user.totpSecretEnc, app.config.keyring);
       if (!verifySync({ secret, token: req.body.code, epochTolerance: 1 }).valid) {
         return reply
           .code(400)
           .send({ statusCode: 400, error: 'Bad Request', message: 'Invalid code' } as never);
       }
-      await app.db.update(users).set({ totpEnabled: true }).where(eq(users.id, auth.userId));
+      pendingTotp.delete(auth.userId);
+      await app.db
+        .update(users)
+        .set({ totpSecretEnc: encryptSecret(secret, app.config.keyring), totpEnabled: true })
+        .where(eq(users.id, auth.userId));
       return { ok: true };
     },
   );
@@ -97,7 +113,7 @@ export const mfaRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/profile/totp/disable',
     {
-      preHandler: requireAuth,
+      preHandler: requireSession,
       schema: {
         tags: ['mfa'],
         body: z.object({ code: z.string().min(6).max(8) }),
@@ -192,10 +208,16 @@ export const mfaRoutes: FastifyPluginAsyncZod = async (app) => {
 
   app.post(
     '/profile/passkeys/options',
-    { preHandler: requireAuth, schema: { tags: ['mfa'], response: { 200: z.any() } } },
-    async (req) => {
+    {
+      preHandler: requireSession,
+      schema: { tags: ['mfa'], body: reauthSchema, response: { 200: z.any(), 403: z.any() } },
+    },
+    async (req, reply) => {
       const auth = req.auth;
       if (!auth) throw new Error('unreachable');
+      if (!(await verifyReauth(app, auth.userId, req.body))) {
+        return reply.code(403).send(reauthFailure);
+      }
       const { rpID, rpName } = rpConfig(baseUrl);
       const existing = await app.db
         .select()
@@ -218,7 +240,7 @@ export const mfaRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post(
     '/profile/passkeys/verify',
     {
-      preHandler: requireAuth,
+      preHandler: requireSession,
       schema: {
         tags: ['mfa'],
         body: z.object({ name: z.string().max(64).default('Passkey'), response: z.any() }),
@@ -262,12 +284,20 @@ export const mfaRoutes: FastifyPluginAsyncZod = async (app) => {
   app.delete(
     '/profile/passkeys/:id',
     {
-      preHandler: requireAuth,
-      schema: { tags: ['mfa'], params: z.object({ id: z.string() }), response: { 200: okSchema } },
+      preHandler: requireSession,
+      schema: {
+        tags: ['mfa'],
+        params: z.object({ id: z.string() }),
+        body: reauthSchema,
+        response: respond(okSchema, 403),
+      },
     },
-    async (req) => {
+    async (req, reply) => {
       const auth = req.auth;
       if (!auth) throw new Error('unreachable');
+      if (!(await verifyReauth(app, auth.userId, req.body))) {
+        return reply.code(403).send(reauthFailure as never);
+      }
       await app.db
         .delete(webauthnCredentials)
         .where(

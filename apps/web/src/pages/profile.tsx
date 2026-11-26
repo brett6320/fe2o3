@@ -70,11 +70,16 @@ function TotpCard() {
   const invalidate = useInvalidateSession();
   const [qr, setQr] = useState<string | null>(null);
   const [code, setCode] = useState('');
+  const [password, setPassword] = useState('');
   const enabled = session.data?.totpEnabled ?? false;
 
   const enroll = useMutation({
-    mutationFn: () => post<{ otpauthUrl: string; qrDataUrl: string }>('/profile/totp/enroll'),
-    onSuccess: (data) => setQr(data.qrDataUrl),
+    mutationFn: () =>
+      post<{ otpauthUrl: string; qrDataUrl: string }>('/profile/totp/enroll', { password }),
+    onSuccess: (data) => {
+      setPassword('');
+      setQr(data.qrDataUrl);
+    },
   });
   const confirm = useMutation({
     mutationFn: () => post<{ ok: boolean }>('/profile/totp/confirm', { code }),
@@ -101,10 +106,27 @@ function TotpCard() {
           : 'Add a second factor using any authenticator app.'}
       </p>
       {!enabled && !qr && (
-        <Button className="mt-4" onClick={() => enroll.mutate()} disabled={enroll.isPending}>
-          Set up TOTP
-        </Button>
+        <form
+          className="mt-4 flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            enroll.mutate();
+          }}
+        >
+          <Input
+            type="password"
+            placeholder="Current password"
+            required
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+          <Button type="submit" disabled={enroll.isPending}>
+            Set up TOTP
+          </Button>
+        </form>
       )}
+      <ErrorText>{enroll.error?.message}</ErrorText>
       {qr && (
         <div className="mt-4 space-y-4">
           <img src={qr} alt="TOTP enrollment QR code" className="size-44 rounded-md bg-white p-2" />
@@ -160,12 +182,14 @@ function PasskeysCard() {
     queryKey: ['passkeys'],
     queryFn: () => api<Passkey[]>('/profile/passkeys'),
   });
+  const [password, setPassword] = useState('');
   const invalidate = () => qc.invalidateQueries({ queryKey: ['passkeys'] });
 
   const register = useMutation({
     mutationFn: async () => {
       const options = await post<Parameters<typeof startRegistration>[0]['optionsJSON']>(
         '/profile/passkeys/options',
+        { password },
       );
       const response = await startRegistration({ optionsJSON: options });
       return post<{ ok: boolean }>('/profile/passkeys/verify', {
@@ -176,7 +200,7 @@ function PasskeysCard() {
     onSuccess: invalidate,
   });
   const remove = useMutation({
-    mutationFn: (id: string) => del(`/profile/passkeys/${id}`),
+    mutationFn: (id: string) => del(`/profile/passkeys/${id}`, { password }),
     onSuccess: invalidate,
   });
 
@@ -198,16 +222,28 @@ function PasskeysCard() {
                 added {new Date(p.createdAt).toLocaleDateString()}
               </span>
             </span>
-            <Button variant="ghost" onClick={() => remove.mutate(p.id)}>
+            <Button variant="ghost" disabled={!password} onClick={() => remove.mutate(p.id)}>
               Remove
             </Button>
           </li>
         ))}
       </ul>
-      <Button className="mt-4" onClick={() => register.mutate()} disabled={register.isPending}>
+      <Input
+        className="mt-4"
+        type="password"
+        placeholder="Current password (required to add or remove)"
+        autoComplete="current-password"
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+      />
+      <Button
+        className="mt-2"
+        onClick={() => register.mutate()}
+        disabled={register.isPending || !password}
+      >
         Add passkey
       </Button>
-      <ErrorText>{register.error?.message}</ErrorText>
+      <ErrorText>{register.error?.message ?? remove.error?.message}</ErrorText>
     </Card>
   );
 }

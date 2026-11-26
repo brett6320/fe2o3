@@ -150,6 +150,19 @@ export async function requireAuth(req: FastifyRequest, reply: FastifyReply) {
   }
 }
 
+/** Like requireAuth, but rejects API-key callers (credential/MFA/key management). */
+export async function requireSession(req: FastifyRequest, reply: FastifyReply) {
+  const failed = await requireAuth(req, reply);
+  if (failed !== undefined) return failed;
+  if (req.auth?.apiKey) {
+    return reply.code(403).send({
+      statusCode: 403,
+      error: 'Forbidden',
+      message: 'This endpoint requires an interactive session; API keys are not accepted',
+    });
+  }
+}
+
 export async function requireSuperadmin(req: FastifyRequest, reply: FastifyReply) {
   const failed = await requireAuth(req, reply);
   if (failed !== undefined) return failed;
